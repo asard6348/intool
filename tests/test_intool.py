@@ -134,6 +134,43 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIsNone(intool.parse_sequence(text))
 
+    def test_quoted_text_is_a_text_step_that_keeps_its_case(self):
+        self.assertEqual(intool.parse_action("'Hello World'"), ("text", "Hello World"))
+        self.assertEqual(intool.parse_action('"Hello"'), ("text", "Hello"))
+        self.assertEqual(intool.parse_action("  'a'  "), ("text", "a"))
+
+    def test_quotes_nest_when_they_differ(self):
+        self.assertEqual(intool.parse_action("'\"hello\"'"), ("text", '"hello"'))
+        self.assertEqual(intool.parse_action("\"it's\""), ("text", "it's"))
+
+    def test_quoted_text_may_contain_commas_and_directives(self):
+        self.assertEqual(
+            intool.parse_sequence("'a, b: c', mouse0, \"wait:1s\""),
+            (("text", "a, b: c"), ("press", [intool.BTN_LEFT]), ("text", "wait:1s")),
+        )
+
+    def test_quoted_text_may_contain_its_own_quote_char_before_a_non_separator(self):
+        self.assertEqual(intool.parse_action("'don't'"), ("text", "don't"))
+        self.assertEqual(intool.parse_sequence("'don't, stop', a")[0], ("text", "don't, stop"))
+
+    def test_split_steps_ignores_commas_inside_quotes(self):
+        self.assertEqual(intool.split_steps("a, 'b, c' , d"), ["a", "'b, c'", "d"])
+        self.assertEqual(intool.split_steps(" , "), [])
+        self.assertEqual(intool.split_steps(None), [])
+
+    def test_unterminated_or_empty_quotes_are_rejected(self):
+        for text in ("'abc", '"abc', "'", "''", '""', "'a', 'b"):
+            with self.subTest(text=text):
+                self.assertIsNone(intool.parse_sequence(text))
+
+    def test_binding_accepts_a_quoted_text_action(self):
+        chord, steps = intool.parse_binding("f7 = '1+1=2', a")
+        self.assertEqual(steps, (("text", "1+1=2"), ("press", [intool.KEYS["a"]])))
+
+    def test_job_builds_a_text_spec(self):
+        job = intool.job_from_fields(fields(action="'Hi'"), need_hotkey=False)
+        self.assertEqual([(item["kind"], item["payload"]) for item in job.specs()], [("text", "Hi")])
+
     def test_parse_hotkey_joins_keys_with_plus(self):
         chord = intool.parse_hotkey("ctrl+k+c")
         self.assertEqual(len(chord), 3)
@@ -2015,6 +2052,38 @@ class EngineTests(unittest.TestCase):
         self._wait_until(lambda: not engine.running and engine.released.is_set())
         self.assertEqual([item["kind"] for item in engine.pulses], ["pos", "press"] * 2)
 
+    def test_text_step_sets_the_clipboard_then_presses_ctrl_v(self):
+        engine = intool.Engine(lambda *args: None, "Auto")
+        executed = []
+        engine._execute = executed.append
+        with mock.patch.object(intool, "set_clipboard") as clipboard, \
+                mock.patch.object(intool, "PASTE_SETTLE", 0):
+            engine._pulse({"kind": "text", "payload": 'Héllo, "x"'})
+        clipboard.assert_called_once_with('Héllo, "x"')
+        self.assertEqual(len(executed), 1)
+        self.assertEqual(executed[0]["kind"], "press")
+        self.assertEqual(executed[0]["state"], "press & release")
+        self.assertEqual(executed[0]["payload"], [intool.KEYS["leftctrl"], intool.KEYS["v"]])
+
+    def test_text_step_does_not_paste_when_the_clipboard_fails(self):
+        engine = intool.Engine(lambda *args: None, "Auto")
+        executed = []
+        engine._execute = executed.append
+        with mock.patch.object(intool, "set_clipboard", side_effect=intool.BackendError("no clipboard")):
+            with self.assertRaises(intool.BackendError):
+                engine._pulse({"kind": "text", "payload": "x"})
+        self.assertEqual(executed, [])
+
+    def test_text_step_runs_in_order_with_other_steps(self):
+        engine = self.FakeEngine()
+        job = intool.job_from_fields(
+            fields(action="a, 'Hi, there', b", s="0", ms="1", repeat="1"), need_hotkey=False,
+        )
+        engine.start(job)
+        self._wait_until(lambda: not engine.running and engine.released.is_set())
+        self.assertEqual([item["kind"] for item in engine.pulses], ["press", "text", "press"])
+        self.assertEqual(engine.pulses[1]["payload"], "Hi, there")
+
     class FakeSource:
         label = "fake"
 
@@ -2394,6 +2463,60 @@ class EngineTests(unittest.TestCase):
                 return
             deadline.wait(0.01)
         raise AssertionError("condition not met in time")
+
+
+class ClipboardTests(unittest.TestCase):
+    @staticmethod
+    def available(*names):
+        return lambda name: f"/usr/bin/{name}" if name in names else None
+
+    def test_wayland_session_prefers_wl_copy(self):
+        with mock.patch.object(intool, "x11_session", return_value=False), \
+                mock.patch.object(intool.shutil, "which", self.available("wl-copy", "xclip")):
+            commands = intool.clipboard_commands()
+        self.assertEqual(commands[0], ["wl-copy"])
+        self.assertEqual(commands[1][0], "xclip")
+
+    def test_x11_session_prefers_xclip_then_xsel(self):
+        with mock.patch.object(intool, "x11_session", return_value=True), \
+                mock.patch.object(intool.shutil, "which", self.available("wl-copy", "xclip", "xsel")):
+            commands = intool.clipboard_commands()
+        self.assertEqual([argv[0] for argv in commands], ["xclip", "xsel", "wl-copy"])
+
+    def test_text_is_sent_as_utf8_on_stdin(self):
+        with mock.patch.object(intool, "IS_WIN", False), \
+                mock.patch.object(intool, "clipboard_commands", return_value=[["wl-copy"]]), \
+                mock.patch.object(intool.subprocess, "run") as run:
+            intool.set_clipboard("Žluťoučký kůň")
+        self.assertEqual(run.call_args.args[0], ["wl-copy"])
+        self.assertEqual(run.call_args.kwargs["input"], "Žluťoučký kůň".encode("utf-8"))
+
+    def test_next_command_is_tried_when_one_fails(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv[0])
+            if argv[0] == "xclip":
+                raise OSError("broken")
+
+        with mock.patch.object(intool, "IS_WIN", False), \
+                mock.patch.object(intool, "clipboard_commands", return_value=[["xclip"], ["xsel"]]), \
+                mock.patch.object(intool.subprocess, "run", run):
+            intool.set_clipboard("x")
+        self.assertEqual(calls, ["xclip", "xsel"])
+
+    def test_missing_clipboard_tools_raise_a_backend_error(self):
+        with mock.patch.object(intool, "IS_WIN", False), \
+                mock.patch.object(intool, "clipboard_commands", return_value=[]):
+            with self.assertRaises(intool.BackendError):
+                intool.set_clipboard("x")
+
+    def test_all_commands_failing_raises_a_backend_error(self):
+        with mock.patch.object(intool, "IS_WIN", False), \
+                mock.patch.object(intool, "clipboard_commands", return_value=[["xclip"]]), \
+                mock.patch.object(intool.subprocess, "run", side_effect=OSError("broken")):
+            with self.assertRaises(intool.BackendError):
+                intool.set_clipboard("x")
 
 
 class ScriptHygieneTests(unittest.TestCase):

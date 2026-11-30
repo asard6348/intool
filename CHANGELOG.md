@@ -2,6 +2,12 @@
 
 All notable changes to Intool are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Text steps.** A step written in single or double quotes, such as `'hello'` or `'"hello"'`, is pasted at the current selection. Commas inside the quotes do not split the sequence, and case is kept.
+
 ## [1.1.1] - 2026-11-25
 
 Compare: [v1.1.0...v1.1.1](https://github.com/asard6348/intool/compare/v1.1.0...v1.1.1)

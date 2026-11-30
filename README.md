@@ -5,7 +5,7 @@ Intool (Input Tool) is a hotkey-triggered input pulser. It repeatedly presses ke
 ## Features
 
 - Actions: any key, mouse button (`mouse0`–`mouse4`), key combinations (`ctrl+z`), or scrolling
-- Action sequences: comma-separated steps with explicit `down:`/`up:`, `wait:`, relative `move:DX:DY` and exact `pos:X:Y` pointer steps
+- Action sequences: comma-separated steps with explicit `down:`/`up:`, `wait:`, relative `move:DX:DY`, exact `pos:X:Y` pointer steps and quoted text to paste
 - Hotkeys of one or more keys joined with `+` (`f8`, `ctrl+f6`, `ctrl+k+c`), and extra hotkeys that each run a different action
 - Recording: capture keys, mouse buttons and pointer positions into an action sequence, with an estimated pointer on Wayland compositors that cannot report it
 - Minimize to the system tray, a daily start and stop schedule, and opening on system startup with chosen arguments
@@ -77,8 +77,11 @@ Separate steps with commas. A plain step (`a`, `ctrl+z`, `mouse0`, `scrollup`) f
 | `wait:TIME` | pause (`wait:500ms`, `wait:2s`); Stop interrupts it |
 | `move:DX:DY` | relative pointer movement (`move:50:-20`) |
 | `pos:X:Y` | exact pointer position (`pos:800:600`) |
+| `'TEXT'` / `"TEXT"` | paste the text at the current selection (`'"hello"'`) |
 
 Example: `pos:400:300, mouse0, wait:1s, move:50:0, mouse0`. The whole sequence runs once per action of every trigger.
+
+Quoted text is placed on the clipboard and pasted with `Ctrl+V` into whatever has focus, replacing the current selection. Case, spaces, commas and non-ASCII characters are kept. The quote characters themselves are not pasted, so `'"hello"'` pastes `"hello"` and `"hello"` pastes `hello`. A quote closes at the first matching quote that is followed by a comma or the end of the action; use the other quote character when the text contains `',` or `",`. The clipboard is overwritten and not restored. Linux needs `wl-copy` (Wayland) or `xclip` or `xsel` (X11); Windows needs nothing extra. Applications that paste with another shortcut, such as terminals, do not respond to `Ctrl+V`.
 
 Exact positions work on Windows and with the xtest backend. With uinput (and the root helper) Intool needs the screen size, which it detects itself on X11 and on Wayland (Hyprland, Sway, KDE, wlroots compositors with `wlr-randr`, and GNOME), or you can set the **Screen size** setting (`1920x1080`). Multi-monitor layouts are measured from the top-left corner, so monitors at negative offsets need the setting.
 

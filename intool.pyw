@@ -44,6 +44,11 @@ RESCAN_SECONDS = 3.0
 DRAIN_READS = 256
 SCROLL_NOTCH = 120
 RELEASE_GAP = 0.03
+PASTE_SETTLE = 0.05
+PASTE_HOLD = 0.03
+CLIPBOARD_TIMEOUT = 3.0
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES = 0, 1, 6, 8, 11
@@ -300,8 +305,31 @@ def parse_directive(head, rest):
     return None
 
 
+QUOTED_TEXT = re.compile(r"""(['"])(.+)\1""", re.DOTALL)
+STEP_PATTERN = re.compile(r"""\s*(?:(['"]).*?\1\s*(?:,|$)|[^,]*(?:,|$))""", re.DOTALL)
+
+
+def split_steps(text):
+    text = text or ""
+    steps = []
+    position = 0
+    while position < len(text):
+        match = STEP_PATTERN.match(text, position)
+        position = match.end()
+        step = match[0].strip()
+        if step.endswith(","):
+            step = step[:-1].rstrip()
+        if step:
+            steps.append(step)
+    return steps
+
+
 def parse_action(text):
-    s = (text or "").strip().lower()
+    raw = (text or "").strip()
+    quoted = QUOTED_TEXT.fullmatch(raw)
+    if quoted:
+        return ("text", quoted[2])
+    s = raw.lower()
     if s in SCROLL_ACTIONS:
         return ("scroll", SCROLL_ACTIONS[s])
     head, separator, rest = s.partition(":")
@@ -312,7 +340,7 @@ def parse_action(text):
 
 
 def parse_sequence(text):
-    steps = [parse_action(part) for part in (text or "").split(",") if part.strip()]
+    steps = [parse_action(part) for part in split_steps(text)]
     return tuple(steps) if steps and None not in steps else None
 
 
@@ -2176,6 +2204,69 @@ class Scheduler:
             self.fire(action)
 
 
+def clipboard_commands():
+    wayland = ["wl-copy"]
+    x11 = ["xclip -selection clipboard", "xsel --clipboard --input"]
+    names = x11 + wayland if x11_session() else wayland + x11
+    commands = []
+    for name in names:
+        argv = shlex.split(name)
+        if shutil.which(argv[0]):
+            commands.append(argv)
+    return commands
+
+
+def set_windows_clipboard(text):
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    for _ in range(20):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.01)
+    else:
+        raise BackendError("The clipboard is in use by another program.")
+    try:
+        data = (text + "\0").encode("utf-16-le")
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not handle:
+            raise BackendError("Could not allocate memory for the clipboard.")
+        ctypes.memmove(kernel32.GlobalLock(handle), data, len(data))
+        kernel32.GlobalUnlock(handle)
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+            kernel32.GlobalFree(handle)
+            raise BackendError("Could not set the clipboard.")
+    finally:
+        user32.CloseClipboard()
+
+
+def set_clipboard(text):
+    if IS_WIN:
+        set_windows_clipboard(text)
+        return
+    commands = clipboard_commands()
+    if not commands:
+        raise BackendError("Pasting text needs wl-copy (Wayland) or xclip or xsel (X11) to be installed.")
+    for argv in commands:
+        try:
+            subprocess.run(
+                argv, input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=CLIPBOARD_TIMEOUT, check=True,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            continue
+    raise BackendError("Could not set the clipboard with " + ", ".join(argv[0] for argv in commands) + ".")
+
+
 class Engine:
     def __init__(self, notify, backend="Auto", on_hotkey=None):
         self.notify = notify
@@ -2286,7 +2377,18 @@ class Engine:
         return {**spec, "kind": "pos", "payload": target}
 
     def _pulse(self, spec):
+        if spec["kind"] == "text":
+            self._paste(spec["payload"])
+            return
         self._execute(self._resolve_move(spec))
+
+    def _paste(self, text):
+        set_clipboard(text)
+        time.sleep(PASTE_SETTLE)
+        self._execute({
+            "kind": "press", "payload": [KEYS["leftctrl"], KEYS["v"]], "state": "press & release",
+            "interval": PASTE_HOLD, "value": SCROLL_NOTCH, "device": "wheel",
+        })
 
     def _execute(self, spec):
         if IS_LINUX:
