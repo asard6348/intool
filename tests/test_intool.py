@@ -2723,10 +2723,21 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(hidden, [True])
         self.assertEqual(self.app.root.wm_state(), "normal")
 
-    def pump(self):
-        for _ in range(16):
+    def pump(self, timeout=10.0, settled=8):
+        deadline = time.monotonic() + timeout
+        previous = None
+        steady = 0
+        while time.monotonic() < deadline:
             self.root.update()
             time.sleep(0.03)
+            state = [
+                (w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height(), w.winfo_viewable())
+                for w in self.open_windows()
+            ]
+            steady = steady + 1 if state and state == previous else 0
+            previous = state
+            if steady >= settled:
+                return
 
     def centre_of(self, widget):
         return widget.winfo_rootx() + widget.winfo_width() / 2, widget.winfo_rooty() + widget.winfo_height() / 2
