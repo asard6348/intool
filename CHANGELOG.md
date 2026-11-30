@@ -2,7 +2,7 @@
 
 All notable changes to Intool are documented in this file.
 
-## [Unreleased]
+## [1.1.2] - 2026-11-30
 
 ### Added
 
